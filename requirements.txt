@@ -1,0 +1,4 @@
+# Only needed for the PAID `anthropic` (Claude) provider in server.py.
+# The FREE providers — ollama (default), gemini, groq — use only the Python
+# standard library, so you can skip `pip install` entirely for those.
+anthropic>=0.69
