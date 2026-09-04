@@ -1025,7 +1025,30 @@
   els.copyBtn.addEventListener("click",async()=>{ const t=recapText(); if(!t)return; try{ await navigator.clipboard.writeText(t); toast("Recap copied to clipboard."); }catch(e){ const ta=document.createElement("textarea"); ta.value=t; document.body.appendChild(ta); ta.select(); try{document.execCommand("copy");toast("Recap copied.");}catch(_){toast("Copy failed — use .md export.");} document.body.removeChild(ta); } });
   els.exportBtn.addEventListener("click",()=>{ const v=activeVersion(); if(!v)return; const cue=activeCue(); const blob=new Blob([recapText()],{type:"text/markdown"}); const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=((cue?cue.name:v.name).replace(/[^\w.-]+/g,"_"))+"_"+v.label+"_recap.md"; document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeout(()=>URL.revokeObjectURL(a.href),1000); toast("Recap exported as .md"); });
 
-  els.shareBtn.addEventListener("click",async()=>{ const code=Math.random().toString(36).slice(2,8).toUpperCase(),link="https://cueback.app/c/"+code; try{ await navigator.clipboard.writeText(link); }catch(e){} toast("Share link copied — directors open it with no login. (Prototype: link is illustrative.)"); });
+  els.shareBtn.addEventListener("click",async()=>{
+    const proj=activeProject();
+    if(!proj){ toast("Start a project first — then you can share it."); return; }
+    els.shareBtn.disabled=true;
+    try{
+      let link;
+      if(collab.id){                       // already shared: just refresh + re-copy
+        await collab.push(true);
+        link=collab.link();
+      }else{
+        const r=await fetch("/api/collab/create",{method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({title:proj.name||"Untitled project",workspace:serializeState()})});
+        if(!r.ok) throw new Error("create failed");
+        const d=await r.json();
+        collab.attach(d.id,d.editorToken);
+        link=collab.link();
+        history.replaceState(null,"","/"+d.id);
+      }
+      try{ await navigator.clipboard.writeText(link); }catch(e){}
+      toast("Share link copied: "+link.replace(/^https?:\/\//,"")+" — your director opens it with no login.");
+    }catch(e){
+      toast("Couldn't create the share link — is the server running?");
+    }finally{ els.shareBtn.disabled=false; }
+  });
 
   // role
   function setRole(role){ state.role=role; document.body.setAttribute("data-role",role); $("roleComposer").classList.toggle("on",role==="composer"); $("roleDirector").classList.toggle("on",role==="director");
@@ -1489,7 +1512,49 @@
   const SAVE_KEY="cueback.save.v1";
   let _saveTimer=null;
   function scheduleSave(){ if(_saveTimer)clearTimeout(_saveTimer); _saveTimer=setTimeout(persistLocal,600); }
-  function persistLocal(){ try{ localStorage.setItem(SAVE_KEY, JSON.stringify(serializeState())); }catch(e){ /* quota / private mode — silent */ } }
+  function persistLocal(){ try{ localStorage.setItem(SAVE_KEY, JSON.stringify(serializeState())); }catch(e){ /* quota / private mode — silent */ } collab.push(); }
+
+  // ---------- shared projects ----------
+  // A shared project lives on the server under a readable, unguessable slug
+  // (e.g. /stellar-haze-4f7k). The composer creates it with "Copy share link";
+  // the director opens that link with no login and leaves marks. Both sides save
+  // the same workspace, last write wins — fine for the usual back-and-forth.
+  const collab={
+    id:null, token:null, _t:null, _busy:false, _dirty:false,
+    tokenKey(id){ return "cueback.editor."+id; },
+    attach(id,token){ this.id=id; if(token){ this.token=token; try{ localStorage.setItem(this.tokenKey(id),token); }catch(e){} }
+      else { try{ this.token=localStorage.getItem(this.tokenKey(id))||null; }catch(e){ this.token=null; } } },
+    link(){ return location.origin+"/"+this.id; },
+    qs(){ return "p="+encodeURIComponent(this.id)+(this.token?"&t="+encodeURIComponent(this.token):""); },
+    push(now){                                   // debounced save of the workspace
+      if(!this.id) return;
+      this._dirty=true;
+      if(this._t) clearTimeout(this._t);
+      const go=async()=>{
+        if(this._busy){ this._t=setTimeout(go,800); return; }
+        this._busy=true; this._dirty=false;
+        try{
+          const proj=activeProject();
+          await fetch("/api/collab/save?"+this.qs(),{method:"POST",headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({title:proj?proj.name:"",workspace:serializeState()})});
+        }catch(e){ /* offline — the local copy still holds everything */ }
+        this._busy=false;
+        if(this._dirty){ this._t=setTimeout(go,1200); }
+      };
+      this._t=setTimeout(go, now?0:1200);
+    },
+    async load(id){                              // open a shared link
+      this.attach(id,null);
+      const r=await fetch("/api/collab/project?"+this.qs());
+      if(!r.ok) throw new Error("load failed");
+      const d=await r.json();
+      const ws=d.workspace||{};
+      if(!deserializeState(ws)) throw new Error("empty workspace");
+      setRole(d.role==="editor"?"composer":"director");
+      switchView("workspace");   // land on the cue, not the brief
+      return d;
+    }
+  };
   function restoreLocal(){ try{ const s=localStorage.getItem(SAVE_KEY); if(!s)return false; return deserializeState(JSON.parse(s)); }catch(e){ return false; } }
   els.saveBtn.addEventListener("click",()=>{
     const blob=new Blob([JSON.stringify(serializeState())],{type:"application/json"});
@@ -1503,7 +1568,24 @@
     try{ const obj=JSON.parse(await f.text()); if(deserializeState(obj)){ persistLocal(); toast("Workspace opened — re-attach audio on a version to play it."); } else toast("That doesn't look like a Cueback save."); }
     catch(err){ toast("Couldn't open that file."); } });
 
-  if(!restoreLocal()) refreshUI();
+  // Boot: /some-slug opens that shared project; otherwise restore this browser's copy.
+  (function boot(){
+    const slug=decodeURIComponent(location.pathname.replace(/^\/+|\/+$/g,""));
+    if(slug && /^[A-Za-z0-9_-]{1,64}$/.test(slug)){
+      refreshUI();
+      collab.load(slug).then((d)=>{
+        toast(d.role==="editor"?"Your shared project is open — changes save automatically."
+                               :"Opened the composer's cue. Mark a moment, tap one sentiment — it saves itself.");
+      }).catch(()=>{
+        collab.id=null; collab.token=null;
+        history.replaceState(null,"","/");
+        if(!restoreLocal()) refreshUI();
+        toast("That share link isn't available any more.");
+      });
+      return;
+    }
+    if(!restoreLocal()) refreshUI();
+  })();
 })();
 </script>
 </body>

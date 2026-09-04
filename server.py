@@ -346,14 +346,29 @@ def _role_for(proj, token):
         return "editor"
     if token and hmac.compare_digest(token, proj.get("viewerToken", "")):
         return "viewer"
-    return None
+    # The project id is itself an unguessable slug (name + random tail), so knowing
+    # the link is enough for director access: open the cues and leave marks.
+    return "viewer"
+
+
+SLUG_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789"  # no lookalike characters
+
+
+def _slugify(s):
+    s = re.sub(r"[^A-Za-z0-9]+", "-", (s or "").strip().lower()).strip("-")
+    return (s[:40].strip("-") or "project")
+
+
+def _slug_tail(n=6):
+    return "".join(secrets.choice(SLUG_ALPHABET) for _ in range(n))
 
 
 def create_project(workspace=None, title=""):
     _ensure_dirs()
-    pid = secrets.token_urlsafe(9)
+    base = _slugify(title)
+    pid = base + "-" + _slug_tail()
     while _proj_path(pid).exists():
-        pid = secrets.token_urlsafe(9)
+        pid = base + "-" + _slug_tail()
     now = int(time.time() * 1000)
     obj = {"id": pid, "editorToken": secrets.token_urlsafe(18),
            "viewerToken": secrets.token_urlsafe(18),
@@ -435,8 +450,8 @@ class Handler(BaseHTTPRequestHandler):
         if not role:
             return self._json(403, {"error": "bad_token"})
         if path == "/api/collab/save":
-            if role != "editor":
-                return self._json(403, {"error": "read_only"})
+            # Both sides save the shared workspace: the composer edits cues and
+            # versions, the director adds marks. Last write wins.
             raw = self._read_body(MAX_JSON)
             if raw is None:
                 return self._json(413, {"error": "too_large"})
@@ -491,7 +506,11 @@ class Handler(BaseHTTPRequestHandler):
         if ROOT not in target.parents and target != ROOT:
             self.send_error(403); return
         if not target.is_file() or DATA in target.parents:
-            self.send_error(404); return
+            # Pretty project link, e.g. /stellar-haze-4f7k — serve the app itself.
+            if "." not in path and re.fullmatch(r"/[A-Za-z0-9_-]{1,64}", path):
+                target = ROOT / "index.html"
+            else:
+                self.send_error(404); return
         data = target.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", MIME.get(target.suffix.lower(), "application/octet-stream"))
