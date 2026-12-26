@@ -32,6 +32,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
+import tell
 from vault import Vault, VaultTrouble
 
 DATA = Path(os.environ.get("CUEBACK_DATA") or Path(__file__).resolve().parent / "data")
@@ -54,6 +55,7 @@ vault: Vault | None = Vault(REPO, TOKEN) if REPO and TOKEN else None
 async def life(_app):
     yield
     if vault:
+        await run_in_threadpool(teller.close)
         await run_in_threadpool(vault.close)
 
 
@@ -188,6 +190,27 @@ def moved(kept: dict) -> JSONResponse:
     return JSONResponse({"detail": "The film changed since then.", "current": {**kept["film"], "rev": kept["rev"]}}, status_code=409)
 
 
+def tell_composer(code: str) -> None:
+    """One alert for everything new; vault.py says how it gets there."""
+    if not vault:
+        return
+    try:
+        kept = read(code)
+    except HTTPException:
+        return  # turned off meanwhile
+    now = tell.heard(kept["film"])
+    if what := tell.news(kept["film"], kept.get("heard") or now):
+        vault.alert(code, what)
+    with _lock:
+        kept = read(code)
+        kept["heard"] = now
+        write(code, kept)
+        vault.save_soon(code, kept)
+
+
+teller = tell.Teller(tell_composer)
+
+
 # ---- the composer's side ----
 @app.get("/api/hello")
 def hello(request: Request) -> dict:
@@ -263,7 +286,7 @@ def _publish(code: str, film: dict, page: str, names: list[str], base: int) -> J
         if was and base != was["rev"]:
             return moved(was)
         rev = (was["rev"] if was else 0) + 1
-        kept = {"rev": rev, "film": film, "page": page, "files": names, "at": dt.datetime.now(dt.timezone.utc).isoformat()}
+        kept = {"rev": rev, "film": film, "page": page, "files": names, "heard": tell.heard(film), "at": dt.datetime.now(dt.timezone.utc).isoformat()}
         if vault:
             vault.save(code, kept)
         write(code, kept)
@@ -336,10 +359,14 @@ def _client_saves(code: str, new: dict, base: int) -> JSONResponse:
         if base != kept["rev"]:
             return moved(kept)
         new.pop("rev", None)
+        before = kept["film"]
+        kept.setdefault("heard", tell.heard(before))
         kept.update(film=new, rev=kept["rev"] + 1)
         write(code, kept)
         if vault:
             vault.save_soon(code, kept)
+            if (now := tell.heard(new)) != tell.heard(before):
+                teller.soon(code, now["sent"] != kept["heard"].get("sent"))
     return JSONResponse({"rev": kept["rev"]})
 
 

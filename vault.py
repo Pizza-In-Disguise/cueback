@@ -243,6 +243,18 @@ class Vault:
                     print(f"couldn’t save before closing: {e}", flush=True)
                     time.sleep(1)
 
+    def alert(self, code: str, what: dict) -> None:
+        """Left where the repository's own workflow finds it and emails its owner."""
+        with self.pushing:
+            path = f"/contents/alerts/{code}.json"
+            try:
+                sha = self._ask("GET", path)["sha"]
+            except VaultTrouble as e:
+                if e.status != 404:
+                    raise
+                sha = None
+            self._ask("PUT", path, {"message": "Something new", "content": base64.b64encode(json.dumps(what, ensure_ascii=False).encode()).decode(), **({"sha": sha} if sha else {})})
+
     def remove(self, code: str) -> None:
         with self.pushing:
             with self.lock:
@@ -258,4 +270,10 @@ class Vault:
                 self.rels.pop(code, None)
             if self.read(code) is not None:
                 self._ask("DELETE", self._path(code), {"message": "Link turned off", "sha": self.shas[code]})
+            try:
+                old = self._ask("GET", f"/contents/alerts/{code}.json")["sha"]
+                self._ask("DELETE", f"/contents/alerts/{code}.json", {"message": "Link turned off", "sha": old})
+            except VaultTrouble as e:
+                if e.status != 404:
+                    raise
             self.shas.pop(code, None)

@@ -22,6 +22,8 @@ It also needs somewhere to keep things. Either:
 
 A free site sleeps when nobody uses it and takes up to a minute to wake.
 
+**Emails (optional, with the free set-up):** put `for-films-repo/cueback-alerts.yml` in the private repository as `.github/workflows/cueback-alerts.yml`. GitHub then emails its owner when a client has left notes: about 5 minutes after they stop, or straight away when they say they're done.
+
 **Or a disk** (paid): mount it at `/var/data` and set `CUEBACK_DATA` to `/var/data`.
 
 Then in CueBack: open a film, **Show the director**, and give it the site's address and key, once.
