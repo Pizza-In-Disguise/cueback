@@ -7,6 +7,8 @@ decides nothing: the composer's CueBack does the work and collects the notes.
 
   CUEBACK_KEY   the composer's key. Without it nobody can add a film.
   CUEBACK_DATA  a folder that survives restarts (a disk, when it's hosted).
+                Without one, see vault.py: a private GitHub repository keeps
+                everything, and this folder is only a copy.
 
 A client needs only their link. It holds a long random code, which is the only
 way in: films are never listed, and search engines are told to stay away.
@@ -14,6 +16,7 @@ way in: films are never listed, and search engines are told to stay away.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import hmac
@@ -22,10 +25,14 @@ import os
 import re
 import shutil
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+
+from vault import Vault, VaultTrouble
 
 DATA = Path(os.environ.get("CUEBACK_DATA") or Path(__file__).resolve().parent / "data")
 KEY = os.environ.get("CUEBACK_KEY", "").strip()
@@ -39,8 +46,25 @@ MAX_FILM = 4 * 1024 * 1024
 KEEP_FREE = 50 * 1024 * 1024
 KEEP_DAYS = 14
 
-app = FastAPI(title="CueBack", docs_url=None, redoc_url=None, openapi_url=None)
+REPO, TOKEN = os.environ.get("CUEBACK_GITHUB_REPO", "").strip(), os.environ.get("CUEBACK_GITHUB_TOKEN", "").strip()
+vault: Vault | None = Vault(REPO, TOKEN) if REPO and TOKEN else None
+
+
+@asynccontextmanager
+async def life(_app):
+    yield
+    if vault:
+        await run_in_threadpool(vault.close)
+
+
+app = FastAPI(title="CueBack", docs_url=None, redoc_url=None, openapi_url=None, lifespan=life)
 _lock = threading.RLock()
+_fetching: dict[str, threading.Lock] = {}
+
+
+@app.exception_handler(VaultTrouble)
+async def no_vault(_request: Request, exc: VaultTrouble) -> JSONResponse:
+    return JSONResponse({"detail": f"The site couldn’t reach where films are kept. {exc}"}, status_code=503)
 
 
 @app.middleware("http")
@@ -77,11 +101,51 @@ def read(code: str) -> dict:
     try:
         return json.loads((folder(code) / "film.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise HTTPException(404, "There’s nothing at this link.")
+        pass
+    # not here since the site last woke up
+    with _lock:
+        if vault and not (folder(code) / "film.json").is_file() and (kept := vault.read(code)):
+            write(code, kept)
+            return kept
+    if vault and (folder(code) / "film.json").is_file():
+        return read(code)
+    raise HTTPException(404, "There’s nothing at this link.")
+
+
+def bring(code: str, name: str) -> Path | None:
+    """A file of the film, fetched if it isn't here."""
+    target = folder(code) / "files" / name
+    if target.is_file():
+        return target
+    with _lock:
+        one = _fetching.setdefault(f"{code}/{name}", threading.Lock())
+    with one:
+        if target.is_file():
+            return target
+        if name.endswith(".jpg"):  # stills travel together, in one file
+            together = bring(code, f"{name.split('-')[0]}.json")
+            stills = json.loads(together.read_text()).get("stills") if together else None
+            for i, still in enumerate(stills or []):
+                (together.parent / f"{together.stem}-{i}.jpg").write_bytes(base64.b64decode(still))
+            return target if target.is_file() else None
+        return target if vault and vault.get(code, name, target) else None
+
+
+def bring_all(code: str, names: list[str]) -> None:
+    for name in names:
+        try:
+            bring(code, name)
+        except (VaultTrouble, HTTPException, OSError):
+            return
+
+
+def here(code: str, name: str) -> bool:
+    return vault.has(code, name) if vault else (folder(code) / "files" / name).is_file()
 
 
 def write(code: str, kept: dict) -> None:
     where = folder(code)
+    where.mkdir(parents=True, exist_ok=True)
     target = where / "film.json"
     day = where / "days" / f"{dt.date.today().isoformat()}.json"
     if target.is_file() and not day.exists():
@@ -129,7 +193,9 @@ def moved(kept: dict) -> JSONResponse:
 def hello(request: Request) -> dict:
     composer(request)
     DATA.mkdir(parents=True, exist_ok=True)
-    return {"cueback": "online", "free": shutil.disk_usage(DATA).free, "lasting": os.path.ismount(DATA)}
+    if vault and (wrong := vault.check()):
+        raise HTTPException(503, wrong)
+    return {"cueback": "online", "free": shutil.disk_usage(DATA).free, "lasting": bool(vault) or os.path.ismount(DATA)}
 
 
 @app.post("/api/films/{code}/have")
@@ -141,8 +207,8 @@ async def have(code: str, request: Request) -> dict:
     for name in (await said(request)).get("names") or []:
         if not NAME.fullmatch(str(name)):
             raise HTTPException(400, "That file name isn’t one of CueBack’s.")
-        done, part = files / name, files / f"{name}.part"
-        out[name] = {"done": done.is_file(), "size": part.stat().st_size if part.is_file() else 0}
+        part = files / f"{name}.part"
+        out[name] = {"done": await run_in_threadpool(here, code, name), "size": part.stat().st_size if part.is_file() else 0}
     return out
 
 
@@ -169,6 +235,8 @@ async def put_file(code: str, name: str, request: Request, at: int, last: bool =
         if "-" not in name and not name.startswith(sum_[:24]) and not name.endswith(".json"):
             part.unlink()
             raise HTTPException(422, "A file was damaged on the way. Send it again.")
+        if vault:
+            await run_in_threadpool(vault.put, code, part, name)
         part.replace(files / name)
     return {"size": at + len(piece)}
 
@@ -180,24 +248,32 @@ async def publish(code: str, request: Request) -> JSONResponse:
     film, page, names = data.get("film"), str(data.get("page")), data.get("files") or []
     if not isinstance(film, dict) or not isinstance(names, list):
         raise HTTPException(400, "That isn’t a film.")
-    names = sorted({str(n) for n in [*names, page]})
+    return await run_in_threadpool(_publish, code, film, page, sorted({str(n) for n in [*names, page]}), number(data.get("base_rev")))
+
+
+def _publish(code: str, film: dict, page: str, names: list[str], base: int) -> JSONResponse:
     where = folder(code)
     with _lock:
-        if any(not NAME.fullmatch(n) or not (where / "files" / n).is_file() for n in names):
+        if any(not NAME.fullmatch(n) or not here(code, n) for n in names):
             raise HTTPException(400, "Some of the film’s files didn’t arrive. Send it again.")
         try:
             was = read(code)
         except HTTPException:
             was = None
-        if was and number(data.get("base_rev")) != was["rev"]:
+        if was and base != was["rev"]:
             return moved(was)
         rev = (was["rev"] if was else 0) + 1
-        write(code, {"rev": rev, "film": film, "page": page, "files": names, "at": dt.datetime.now(dt.timezone.utc).isoformat()})
+        kept = {"rev": rev, "film": film, "page": page, "files": names, "at": dt.datetime.now(dt.timezone.utc).isoformat()}
+        if vault:
+            vault.save(code, kept)
+        write(code, kept)
         # a client may still have the last version open, so its files go one send later
         keep = {*names, *(was or {}).get("files", [])}
         for f in (where / "files").iterdir():
-            if f.name not in keep:
+            if f.name not in keep and not f.name.endswith(".jpg"):
                 f.unlink(missing_ok=True)
+        if vault:
+            vault.tidy(code, keep)
     return JSONResponse({"rev": rev})
 
 
@@ -208,7 +284,7 @@ async def revs(request: Request) -> dict:
     out = {}
     for code in (await said(request)).get("codes") or []:
         try:
-            out[code] = read(str(code))["rev"]
+            out[code] = (await run_in_threadpool(read, str(code)))["rev"]
         except HTTPException:
             continue
     return out
@@ -219,6 +295,8 @@ def take_down(code: str, request: Request) -> dict:
     composer(request)
     where = folder(code)
     with _lock:
+        if vault:
+            vault.remove(code)
         if where.is_dir():
             shutil.rmtree(where)
     return {"ok": True}
@@ -246,20 +324,28 @@ async def client_saves(code: str, request: Request) -> JSONResponse:
     new = data.get("project")
     if not isinstance(new, dict) or not isinstance(new.get("marks"), list) or not isinstance(new.get("cues"), list):
         raise HTTPException(400, "That isn’t a film.")
+    return await run_in_threadpool(_client_saves, code, new, number(data.get("base_rev")))
+
+
+def _client_saves(code: str, new: dict, base: int) -> JSONResponse:
+    if vault and vault.behind():
+        # their browser holds on to the notes until this works again
+        raise HTTPException(503, "The site can’t keep notes just now. Yours are safe on this page, and save themselves when it can.")
     with _lock:
         kept = read(code)
-        if number(data.get("base_rev")) != kept["rev"]:
+        if base != kept["rev"]:
             return moved(kept)
         new.pop("rev", None)
         kept.update(film=new, rev=kept["rev"] + 1)
         write(code, kept)
+        if vault:
+            vault.save_soon(code, kept)
     return JSONResponse({"rev": kept["rev"]})
 
 
 @app.get("/api/f/{code}/files/{name}")
 def get_file(code: str, name: str) -> FileResponse:
-    target = folder(code) / "files" / name
-    if not NAME.fullmatch(name) or name.endswith(".html") or not target.is_file():
+    if not NAME.fullmatch(name) or name.endswith(".html") or not (target := bring(code, name)):
         raise HTTPException(404, "There’s no such file.")
     return FileResponse(target, media_type=TYPES[name.rsplit(".", 1)[-1]], headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
@@ -292,9 +378,13 @@ def robots() -> PlainTextResponse:
 def page(title: str, code: str) -> HTMLResponse:
     try:
         kept = read(code)
-        html = (folder(code) / "files" / kept["page"]).read_text(encoding="utf-8")
+        html = (bring(code, kept["page"]) or Path("missing")).read_text(encoding="utf-8")
+    except VaultTrouble:
+        return note("The film isn’t opening just now", "Try again in a few minutes.", 503)
     except (HTTPException, FileNotFoundError):
         return note("This link isn’t open any more", "It may have been turned off, or part of it may be missing. Ask your composer for a new one.", 404)
+    if vault:  # have the film on its way before the player asks for it
+        threading.Thread(target=bring_all, args=(code, [n for n in kept["files"] if not n.endswith(".html")]), daemon=True).start()
     boot = json.dumps({"online": code})
     return HTMLResponse(html.replace(SLOT, f'<script id="cueback-film" type="application/json">{boot}</script>'))
 
