@@ -1,4 +1,3 @@
-# Only needed for the PAID `anthropic` (Claude) provider in server.py.
-# The FREE providers — ollama (default), gemini, groq — use only the Python
-# standard library, so you can skip `pip install` entirely for those.
-anthropic>=0.69
+fastapi==0.141.1
+starlette==1.6.0
+uvicorn==0.52.4
